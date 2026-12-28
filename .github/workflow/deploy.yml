@@ -1,0 +1,107 @@
+
+name: Deploy Website to AWS EC2
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to EC2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy website through AWS SSM
+        env:
+          EC2_INSTANCE_ID: ${{ secrets.EC2_INSTANCE_ID }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > deploy.sh <<'SCRIPT'
+          set -euo pipefail
+
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          curl -fL \
+            "https://github.com/ShashiniKariyawasam/aws-github-actions-cicd-deployment/archive/${COMMIT_SHA}.tar.gz" \
+            -o "$WORK_DIR/source.tar.gz"
+
+          tar -xzf "$WORK_DIR/source.tar.gz" -C "$WORK_DIR"
+
+          SOURCE_DIR=$(find "$WORK_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+
+          test -f "$SOURCE_DIR/index.html"
+          test -f "$SOURCE_DIR/style.css"
+
+          mkdir -p /var/www/html/project4
+
+          install -o www-data -g www-data -m 644 \
+            "$SOURCE_DIR/index.html" \
+            /var/www/html/project4/index.html
+
+          install -o www-data -g www-data -m 644 \
+            "$SOURCE_DIR/style.css" \
+            /var/www/html/project4/style.css
+
+          echo "Project 4 deployment completed successfully."
+          SCRIPT
+
+          SCRIPT_B64=$(base64 -w 0 deploy.sh)
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --parameters "{\"commands\":[\"export COMMIT_SHA=${COMMIT_SHA}; echo ${SCRIPT_B64} | base64 -d | bash\"]}" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for attempt in {1..60}; do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --query "StandardOutputContent" \
+                --output text
+              exit 0
+            fi
+
+            if [[ "$STATUS" =~ ^(Failed|Cancelled|TimedOut)$ ]]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --query "StandardErrorContent" \
+                --output text
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Deployment timed out while waiting for SSM."
+          exit 1
